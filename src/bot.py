@@ -1,233 +1,375 @@
-
 import asyncio
 import logging
+import signal
 import time
-import os
-from dotenv import load_dotenv
+from datetime import timedelta
+
 from nostr_sdk import (
-    KeySecurity,
-    Keys, 
-    Client, 
-    NostrSigner, 
-    Filter, 
-    Timestamp, 
+    ClientBuilder,
     EventBuilder,
+    Filter,
     Kind,
-    Tag,
-    RelayLimits,
+    Keys,
+    PublicKey,
     RelayUrl,
-    HandleNotification,
-    Alphabet,
-    SingleLetterTag
+    ReqTarget,
+    SignerAuthenticator,
+    Tag,
+    Timestamp,
+    uniffi_set_event_loop,
 )
-from src.btcmap import get_city_bbox, get_bitcoin_bars
-from langdetect import detect, DetectorFactory
 
-# Deterministic language detection
-DetectorFactory.seed = 0
+from src.btcmap import MapLookupError, get_bitcoin_bars, get_city_bbox
+from src.config import lookback_seconds, public_key_npub, relay_urls, secret_key
+from src.reply import (
+    build_reply,
+    detect_language,
+    extract_city,
+    is_relevant,
+    lookup_failed_message,
+)
 
 logger = logging.getLogger(__name__)
 
-# Load environment variables
-load_dotenv()
 
-logger = logging.getLogger(__name__)
+def load_bot_keys(ephemeral=False):
+    """Load NOSTR_NSEC, or generate a throwaway key when ``ephemeral`` is set.
 
-# Load environment variables
-load_dotenv()
+    A bad key is a startup error. Generating a random identity in that case
+    would make the bot look alive while ignoring the owner's npub.
+    """
+    if ephemeral:
+        logger.warning(
+            "Starting with a temporary key. Mentions of your real npub will not be seen."
+        )
+        return Keys.generate()
 
-class BarstrHandler(HandleNotification):
-    def __init__(self, client, public_key):
-        self.client = client
-        self.public_key = public_key
-        self.processed_ids = set()
-        
-    async def handle(self, relay_url, subscription_id, event):
-        # This method is called from Rust. 
-        # We process the event asynchronously.
+    raw = secret_key()
+    if not raw:
+        raise SystemExit(
+            "NOSTR_NSEC is not set. Copy .env.example to .env and add your nsec or hex key, "
+            "or pass --ephemeral to try the bot with a temporary identity."
+        )
+    try:
+        return Keys.parse(raw)
+    except Exception as exc:
+        raise SystemExit(f"NOSTR_NSEC is not a valid nsec or hex private key ({exc}).") from exc
+
+
+def load_watch_pubkey(ephemeral=False):
+    """Public key used by read-only checks. Publishing still needs the secret."""
+    if ephemeral:
+        keys = Keys.generate()
+        return keys.public_key(), keys
+    raw = secret_key()
+    if raw:
         try:
-             # Debug log
-             # logger.info(f"Got event kind {event.kind().as_u64()} from {relay_url}")
-             
-             # Since we are async now, we can await directly
-             await self.process_event(event)
-        except Exception as e:
-             logger.error(f"Error processing event: {e}")
+            keys = Keys.parse(raw)
+        except Exception as exc:
+            raise SystemExit(f"NOSTR_NSEC is not a valid nsec or hex private key ({exc}).") from exc
+        return keys.public_key(), keys
+    npub = public_key_npub()
+    if npub:
+        try:
+            return PublicKey.parse(npub), None
+        except Exception as exc:
+            raise SystemExit(f"NOSTR_NPUB is not a valid npub or hex public key ({exc}).") from exc
+    raise SystemExit(
+        "Set NOSTR_NSEC (to publish) or NOSTR_NPUB (read-only check). See .env.example."
+    )
 
-    async def handle_msg(self, relay_url, msg):
-        pass
-        
+
+def reply_tags_for(event):
+    """NIP-10 tags so clients thread the reply under the note we answered."""
+    rows = []
+    for tag in event.tags():
+        try:
+            rows.append(tag.to_vec())
+        except Exception:
+            continue
+
+    root_id = None
+    for row in rows:
+        if len(row) >= 4 and row[0] == "e" and row[3] == "root":
+            root_id = row[1]
+            break
+    if root_id is None:
+        for row in rows:
+            if len(row) >= 2 and row[0] == "e":
+                root_id = row[1]
+                break
+
+    reply_id = event.id().to_hex()
+    if root_id is None:
+        root_id = reply_id
+
+    tags = [Tag.parse(["e", root_id, "", "root"])]
+    if reply_id != root_id:
+        tags.append(Tag.parse(["e", reply_id, "", "reply"]))
+
+    pubkeys = [event.author().to_hex()]
+    for row in rows:
+        if len(row) >= 2 and row[0] == "p" and row[1] not in pubkeys:
+            pubkeys.append(row[1])
+    for pubkey in pubkeys:
+        try:
+            tags.append(Tag.public_key(PublicKey.parse(pubkey)))
+        except Exception:
+            logger.debug("Skipping p tag that is not a public key: %s", pubkey)
+    return tags
+
+
+class BarstrHandler:
+    def __init__(self, client, keys):
+        self.client = client
+        self.keys = keys
+        self.public_key = keys.public_key()
+        self.processed_ids = set()
+
     async def process_event(self, event):
         event_id = event.id().to_hex()
         if event_id in self.processed_ids:
             return
         self.processed_ids.add(event_id)
-        
-        # Cleanup if too big
         if len(self.processed_ids) > 10000:
             self.processed_ids.clear()
 
+        if event.kind().as_u16() != 1:
+            return
+
+        author_hex = event.author().to_hex()
+        bot_hex = self.public_key.to_hex()
+        if author_hex == bot_hex:
+            return
+
         content = event.content().strip()
-        tags = event.tags().to_vec()
-        
-        # Check if we are mentioned (p tag) OR if it contains #barstr
-        is_mentioned = False
-        bot_pk_hex = self.public_key.to_hex()
-        for t in tags:
-            # Check for 'p' tag with our pubkey
-            t_vec = t.as_vec()
-            if len(t_vec) >= 2 and t_vec[0] == "p" and t_vec[1] == bot_pk_hex:
-                is_mentioned = True
-                break
-        
-        has_hashtag = "#barstr" in content.lower()
-        
-        # If neither mentioned nor hashtag, ignore (unless firehose catches spam, we filter here)
-        if not is_mentioned and not has_hashtag:
-            # Check if tags contain hashtag if not in content
-            # (We relying on content for simplicity as per previous step)
+        tag_rows = [tag.to_vec() for tag in event.tags()]
+        if not is_relevant(content, tag_rows, bot_hex):
             return
 
-        logger.info(f"Received relevant event: {content} from {event.author().to_bech32()}")
-        
-        # Clean content to find the city
-        parts = content.split()
-        clean_words = []
-        for w in parts:
-            w_lower = w.lower()
-            if "#barstr" in w_lower:
-                continue
-            if "nostr:" in w_lower or "@" in w_lower: 
-                # naive mention removal, ideally check if it matches us
-                continue
-            clean_words.append(w)
-            
-        if not clean_words:
+        try:
+            author_label = event.author().to_bech32()
+        except Exception:
+            author_label = author_hex
+        logger.info("Received relevant event: %s from %s", content, author_label)
+
+        query = extract_city(content)
+        if not query:
+            logger.info("Note mentioned Barstr but did not include a city.")
             return
 
-        query_text = " ".join(clean_words) # This is the "city" or query
-        
-        # Language Detection
-        lang = "en"
+        lang = detect_language(query)
+        logger.info("Looking up bars in: %s (detected lang: %s)", query, lang)
+
         try:
-            # Detect language of the query + context (original content might be better for detection?)
-            # But the query is what matters. "Buenos Aires" -> es?
-            # Let's try detecting the full cleaned content.
-            if len(query_text) > 3:
-                lang = detect(query_text)
-        except:
-            pass
-            
-        # Specific override for user preference if desired, but sticking to detection.
-        # "Buenos Aires" often detects as 'es' or 'en'.
-        
-        logger.info(f"Looking up bars in: {query_text} (Detected lang: {lang})")
-        
-        # Fetch Data
-        bbox = get_city_bbox(query_text)
-        
-        # Responses
-        msgs = {
-            "en": {
-                "not_found_map": "Sorry, I couldn't find the city '{city}' on the map.",
-                "not_found_bars": "I found the city '{city}', but I couldn't find any Bitcoin-friendly bars there on BTCmap.",
-                "found_header": "Here are the Bitcoin-friendly bars in {city}:",
-                "more": "... and {count} more. Check https://btcmap.org"
-            },
-            "es": {
-                "not_found_map": "Lo siento, no pude encontrar la ciudad '{city}' en el mapa.",
-                "not_found_bars": "Encontré la ciudad '{city}', pero no encontré bares Bitcoin-friendly ahí en BTCmap.",
-                "found_header": "Aquí están los bares Bitcoin-friendly de tu ciudad ({city}):",
-                "more": "... y {count} más. Revisa https://btcmap.org"
-            }
-        }
-        
-        # Default to English if lang not supported
-        labels = msgs.get(lang, msgs["en"])
-        
-        if not bbox:
-            reply_msg = labels["not_found_map"].format(city=query_text)
-        else:
-            bars = get_bitcoin_bars(bbox)
-            if not bars:
-                reply_msg = labels["not_found_bars"].format(city=query_text)
-            else:
-                lines = [labels["found_header"].format(city=query_text)]
-                for bar in bars[:10]:
-                    icon = "⚡" if bar['lightning'] else "⛓️"
-                    lines.append(f"{icon} {bar['name']} ({bar['amenity']})")
-                
-                if len(bars) > 10:
-                    lines.append(labels["more"].format(count=len(bars)-10))
-                
-                reply_msg = "\n".join(lines)
-        
+            bbox = await asyncio.to_thread(get_city_bbox, query)
+            bars = await asyncio.to_thread(get_bitcoin_bars, bbox) if bbox else []
+            reply_msg = build_reply(query, lang, bbox, bars)
+        except MapLookupError as exc:
+            logger.error("Lookup failed for %s: %s", query, exc)
+            reply_msg = lookup_failed_message(lang)
+
         try:
-           # Use text_note_reply helper to correctly set reply tags (NIP-10)
-           # Pass None/empty list for relay_url_hint if not needed (it's optional)
-           builder = EventBuilder.text_note_reply(reply_msg, event, None, None)
-           await self.client.send_event_builder(builder)
-           logger.info(f"Replied to {event_id}")
-           
-        except Exception as e:
-            logger.error(f"Failed to reply: {e}")
+            builder = EventBuilder(Kind(1), reply_msg).tags(reply_tags_for(event))
+            signed = builder.finalize(self.keys)
+            await self.client.send_event(signed)
+            logger.info("Replied to %s", event_id)
+        except Exception as exc:
+            logger.error("Failed to reply: %s", exc)
+
 
 class BarstrBot:
-    def __init__(self):
+    def __init__(self, ephemeral=False, relays=None):
+        self.ephemeral = ephemeral
+        self.relays = list(relays) if relays else None
         self.client = None
         self.keys = None
-        
-    async def start(self):
-        load_dotenv()
-        
-        nsec = os.getenv("NOSTR_NSEC")
-        if nsec:
+        self._closed = False
+        self._shutdown_lock = None
+
+    def _install_stop_signals(self):
+        """Stop by closing the client. Cancelling the relay future crashes the process."""
+        loop = asyncio.get_running_loop()
+
+        def request_stop():
+            logger.info("Stop requested.")
+            asyncio.create_task(self._shutdown())
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                self.keys = Keys.parse(nsec)
-                logger.info("Loaded keys from environment.")
-            except Exception as e:
-                logger.error(f"Invalid NSEC in environment: {e}")
-                self.keys = Keys.generate()
-        else:
-            logger.info("No NSEC found. Generating random keys for this session.")
-            self.keys = Keys.generate()
-            
-        logger.info(f"Bot Public Key (npub): {self.keys.public_key().to_bech32()}")
-            
-        signer = NostrSigner.keys(self.keys)
-        self.client = Client(signer)
-        
-        # Add relays
-        relays = [
-            "wss://relay.damus.io",
-            "wss://relay.primal.net",
-            "wss://relay.nostr.band"
-        ]
-        
+                loop.add_signal_handler(sig, request_stop)
+            except NotImplementedError:
+                return
+
+    async def _client(self, keys):
+        uniffi_set_event_loop(asyncio.get_running_loop())
+        # SignerAuthenticator lets the client answer NIP-42 AUTH challenges.
+        client = ClientBuilder().authenticator(SignerAuthenticator(keys)).build()
+        # Visible to the signal handler while connect() is still running.
+        self.client = client
+        relays = self.relays if self.relays is not None else relay_urls()
+        added = 0
         for relay in relays:
-            await self.client.add_relay(RelayUrl.parse(relay))
-            
-        await self.client.connect()
-        logger.info("Connected to relays.")
-        
-        # Look back only a short time/simulated context since we are "starting" now
-        since_time = Timestamp.from_secs(int(time.time()) - 300)
+            try:
+                await client.add_relay(RelayUrl.parse(relay))
+                added += 1
+            except Exception as exc:
+                logger.error("Could not add relay %s: %s", relay, exc)
+        if added == 0:
+            raise SystemExit("No relays could be added. Check NOSTR_RELAYS.")
+        try:
+            await client.connect(timedelta(seconds=15))
+        except Exception:
+            if self._closed:
+                logger.info("Connection closed before it finished.")
+                return
+            raise
+        if self._closed:
+            return
+        logger.info("Connected to %s relay(s).", added)
+        await self._log_relay_status()
 
-        # 1. Mentions filter: Kind 1, p tag = bot_pubkey
-        f_mentions = Filter().kind(Kind(1)).pubkey(self.keys.public_key()).since(since_time)
-        await self.client.subscribe(f_mentions, None)
-        logger.info("Subscribed to Mentions.")
+    def _filters(self, pubkey):
+        since_time = Timestamp.from_secs(max(0, int(time.time()) - lookback_seconds()))
+        # A limit keeps relays that reject open-ended filters from dropping the subscription.
+        mentions = Filter().kind(Kind(1)).pubkey(pubkey).since(since_time).limit(100)
+        hashtags = (
+            Filter()
+            .kind(Kind(1))
+            .hashtags(["barstr", "Barstr"])
+            .since(since_time)
+            .limit(100)
+        )
+        return mentions, hashtags
 
-        # 2. Hashtag filter: Kind 1, #barstr / #Barstr
-        # Note: We use chained .hashtag() based on previous learnings
-        f_hashtags = Filter().kind(Kind(1)).hashtag("barstr").hashtag("Barstr").since(since_time)
-        await self.client.subscribe(f_hashtags, None)
-        logger.info("Subscribed to Hashtags.")
-        
-        handler = BarstrHandler(self.client, self.keys.public_key())
-        await self.client.handle_notifications(handler)
+    async def start(self, ready=None):
+        self._install_stop_signals()
+        self.keys = load_bot_keys(ephemeral=self.ephemeral)
+        logger.info("Bot public key (npub): %s", self.keys.public_key().to_bech32())
+        await self._client(self.keys)
+        if self._closed or self.client is None:
+            return
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    bot = BarstrBot()
-    asyncio.run(bot.start())
+        mentions, hashtags = self._filters(self.keys.public_key())
+        mentions_sub = await self.client.subscribe(ReqTarget.auto([mentions]), "barstr-mentions")
+        hashtags_sub = await self.client.subscribe(ReqTarget.auto([hashtags]), "barstr-hashtags")
+        logger.info("Subscribed to mentions (%s).", _subscription_summary(mentions_sub))
+        logger.info("Subscribed to #barstr (%s).", _subscription_summary(hashtags_sub))
+        if not mentions_sub.success and not hashtags_sub.success:
+            raise SystemExit("No relay accepted the subscription. Check NOSTR_RELAYS and network access.")
+
+        if ready is not None:
+            ready.set()
+
+        handler = BarstrHandler(self.client, self.keys)
+        try:
+            await self._listen(handler)
+        finally:
+            await self._shutdown()
+
+    async def _listen(self, handler):
+        if self.client is None:
+            return
+        stream = self.client.notifications()
+        while True:
+            notification = await stream.next()
+            if notification is None or notification.is_shutdown():
+                logger.info("Notification stream closed.")
+                return
+            if not notification.is_new_event():
+                continue
+            try:
+                await handler.process_event(notification.event)
+            except Exception as exc:
+                logger.error("Error processing event: %s", exc)
+
+    async def check(self):
+        """Read recent mentions from relays and print them. Does not publish."""
+        pubkey, keys = load_watch_pubkey(ephemeral=self.ephemeral)
+        try:
+            # A read-only check still needs a signer object for the client builder
+            # when the secret is available. Without one, connect anonymously.
+            if keys is None:
+                uniffi_set_event_loop(asyncio.get_running_loop())
+                self.client = ClientBuilder().build()
+                relays = self.relays if self.relays is not None else relay_urls()
+                for relay in relays:
+                    await self.client.add_relay(RelayUrl.parse(relay))
+                await self.client.connect(timedelta(seconds=15))
+            else:
+                self.keys = keys
+                await self._client(keys)
+                if self.client is None:
+                    raise SystemExit("Could not connect to relays.")
+
+            mentions, hashtags = self._filters(pubkey)
+            events = await self.client.fetch_events(
+                ReqTarget.auto([mentions, hashtags]),
+                timedelta(seconds=8),
+            )
+        finally:
+            await self._shutdown()
+
+        logger.info("Public key: %s", pubkey.to_bech32())
+        if not events:
+            print("No recent #barstr notes or mentions in the lookback window.")
+            return 0
+        print(f"Found {len(events)} recent note(s):")
+        for event in events:
+            author = event.author().to_bech32()
+            preview = " ".join(event.content().split())
+            if len(preview) > 180:
+                preview = preview[:177] + "..."
+            print(f"- {author}: {preview}")
+        return 0
+
+    async def _log_relay_status(self):
+        if self.client is None:
+            return
+        try:
+            relays = await self.client.relays()
+        except Exception as exc:
+            logger.debug("Could not list relays: %s", exc)
+            return
+        for url, relay in relays.items():
+            try:
+                logger.info("Relay %s: %s", url, relay.status())
+            except Exception:
+                logger.info("Relay %s: status unknown", url)
+
+    async def _shutdown(self):
+        if self._shutdown_lock is None:
+            self._shutdown_lock = asyncio.Lock()
+        async with self._shutdown_lock:
+            if self._closed:
+                return
+            self._closed = True
+            client = self.client
+            self.client = None
+            if client is None:
+                return
+            # Disconnect before shutdown. Dropping live sockets during interpreter
+            # teardown has crashed the nostr-sdk binding.
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.debug("Client disconnect: %s", exc)
+            try:
+                await client.shutdown()
+            except Exception as exc:
+                logger.debug("Client shutdown: %s", exc)
+
+
+def _subscription_summary(output):
+    try:
+        failed_bits = [f"{url}: {reason}" for url, reason in output.failed.items()]
+        failed = "; ".join(failed_bits) if failed_bits else "none"
+        return f"ok={len(output.success)}, failed={failed}"
+    except Exception:
+        return "requested"
+
+
+async def run_bot(ephemeral=False, relays=None, ready=None):
+    bot = BarstrBot(ephemeral=ephemeral, relays=relays)
+    await bot.start(ready=ready)
+    return bot
